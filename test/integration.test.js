@@ -520,11 +520,25 @@ test("new-tab inheritance: with the group in the same window, no lookups delay t
 
 /**
  * Firefox suspends an idle MV3 event page and wakes it with the very event that
- * needs handling. Import the module and fire events at once, without waiting
- * for `ready`, to model that cold start.
+ * needs handling. Storage is held back until `wake()` is called, so events fired
+ * before then are guaranteed to arrive ahead of boot.
  */
 async function coldWake(init) {
   const harness = installFakeBrowser(init);
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  const get = harness.browser.storage.local.get;
+  harness.browser.storage.local.get = async (keys) => {
+    await gate;
+    return get(keys);
+  };
+  harness.wake = release;
+  /** By the time anyone asks, the tab has finished loading `url`. */
+  harness.loaded = (id, url) =>
+    Object.assign(
+      harness.state.tabs.find((x) => x.id === id),
+      { url, status: "complete" }
+    );
   const bg = await import(
     new URL(`../background.js?${++loadCounter}`, import.meta.url)
   );
@@ -552,6 +566,8 @@ test("cold wake: the first Ctrl+T after the page was suspended is still inherite
     url: "about:newtab",
     status: "complete",
   });
+  h.loaded(blank.id, "about:newtab");
+  h.wake();
   await h.bg.ready;
   await h.bg.settled();
 
@@ -578,11 +594,13 @@ test("cold wake: an external link that navigates before boot finishes is still r
 
   h.emit("tabs.onCreated", t);
   h.emit("tabs.onActivated", { tabId: t.id, windowId: 1 });
-  const res = await h.bg.handleRequest({
+  const request = h.bg.handleRequest({
     tabId: t.id,
     frameId: 0,
     url: "https://mail.example.com/message/42",
   });
+  h.wake();
+  const res = await request;
   await h.bg.settled();
 
   assert.deepEqual(res, { cancel: true });
@@ -617,4 +635,86 @@ test("a failed boot never leaves a blocking request waiting", { timeout: 2000 },
     url: "https://example.com/",
   });
   assert.deepEqual(res, {});
+});
+
+const BOTH_ON = {
+  settings: { newTabInheritsContainer: true, groupDefaultContainer: true },
+};
+
+test("a blank new tab is never moved to another window (that drops address-bar focus)", async () => {
+  for (const newGroupWindow of ["current", "new"]) {
+    for (const groupElsewhere of [true, false]) {
+      const h = await loadBackground({
+        containers: [WORK],
+        storageLocal: { settings: { groupDefaultContainer: true, newGroupWindow } },
+      });
+      if (groupElsewhere) {
+        const old = h.addTab({ windowId: 2, url: "https://example.com/" });
+        await h.bg.placeTab(old.id); // "No Container" group lives in window 2
+      }
+      h.addTab({ windowId: 1, cookieStoreId: "c-work", url: "https://w.test/" });
+      const blank = h.addTab({ windowId: 1, url: "about:newtab", active: true });
+
+      await h.bg.placeTab(blank.id);
+      await h.bg.reconcileAll();
+
+      const after = h.state.tabs.find((x) => x.id === blank.id);
+      assert.equal(after.windowId, 1, `${newGroupWindow}/${groupElsewhere}`);
+    }
+  }
+});
+
+test("a deferred new tab joins its group once it goes somewhere", async () => {
+  const h = await loadBackground({
+    containers: [WORK],
+    storageLocal: { settings: { groupDefaultContainer: true } },
+  });
+  const old = h.addTab({ windowId: 2, url: "https://example.com/" });
+  await h.bg.placeTab(old.id);
+  h.addTab({ windowId: 1, cookieStoreId: "c-work", url: "https://w.test/" });
+  const blank = h.addTab({ windowId: 1, url: "about:newtab", active: true });
+  await h.bg.placeTab(blank.id);
+
+  await h.browser.tabs.update(blank.id, { url: "https://there.test/" });
+  h.emit("tabs.onUpdated", blank.id, { url: "https://there.test/" }, {
+    ...blank,
+    url: "https://there.test/",
+  });
+  await h.bg.settled();
+
+  const tabs = h.snapshotTabs();
+  const moved = tabs.find((x) => x.id === blank.id);
+  assert.equal(moved.w, 2);
+  assert.equal(moved.g, tabs.find((x) => x.id === old.id).g);
+});
+
+test("cold wake right after startup, before any tab switch, still inherits", async () => {
+  // First life of the page: boots with a Work tab active; no onActivated fires.
+  const first = installFakeBrowser({ containers: [WORK], storageLocal: BOTH_ON });
+  first.addTab({ windowId: 1, cookieStoreId: "c-work", active: true });
+  const bg1 = await import(
+    new URL(`../background.js?${++loadCounter}`, import.meta.url)
+  );
+  await bg1.ready;
+
+  // Suspended, then woken by Ctrl+T: only storage carries over.
+  const h = await coldWake({
+    containers: [WORK],
+    storageLocal: BOTH_ON,
+    storageSession: first.state.storageSession,
+  });
+  h.addTab({ windowId: 1, cookieStoreId: "c-work" });
+  const blank = h.addTab({ windowId: 1, url: "about:newtab", active: true });
+  h.emit("tabs.onCreated", blank);
+  h.emit("tabs.onActivated", { tabId: blank.id, windowId: 1 });
+  h.emit("tabs.onUpdated", blank.id, { status: "complete", url: "about:newtab" }, {
+    ...blank,
+    status: "complete",
+  });
+  h.loaded(blank.id, "about:newtab");
+  h.wake();
+  await h.bg.ready;
+  await h.bg.settled();
+
+  assert.ok(!h.state.tabs.some((x) => x.id === blank.id), "blank tab replaced");
 });

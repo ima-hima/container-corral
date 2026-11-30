@@ -95,8 +95,11 @@ above. This toggle has no effect on release or Beta Firefox.
   delayed reconciles) so Firefox finishes re-creating windows, tabs and groups
   before the extension moves anything.
 
-The only time a tab *isn't* pulled into its container's window is when that
-would empty Firefox's last remaining window.
+A tab *isn't* pulled into its container's window when that would empty Firefox's
+last remaining window. And a new tab you're looking at but haven't used yet is
+never moved to another window, because that would drop the address-bar focus
+(extensions can't restore it); it joins its group once you navigate somewhere,
+or at a later reconcile after you've switched away.
 
 **New-tab container inheritance** (off by default)
 

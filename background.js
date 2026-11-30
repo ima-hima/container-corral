@@ -315,7 +315,24 @@ async function windowForNewGroup(tab) {
   }
 }
 
-async function placeTab(tabId) {
+/*
+ * Extensions can't give the address bar focus, and moving a tab to another
+ * window throws away the focus a new tab starts with. So a new tab the user is
+ * looking at but hasn't used yet is never moved; it's grouped once it goes
+ * somewhere (or by a later reconcile).
+ */
+const isUnusedNewTab = (tab) => tab.active && isBlankNewTab(tab.url);
+const awaitingPlacement = new Set(); // tabIds
+
+/** Would grouping `tab` take it out of its window? */
+async function wouldLeaveWindow(tab, target) {
+  if (target) return target.windowId !== tab.windowId;
+  if (settings.newGroupWindow !== "new") return false;
+  const siblings = await browser.tabs.query({ windowId: tab.windowId });
+  return siblings.length > 1;
+}
+
+async function placeTab(tabId, { force = false } = {}) {
   let tab;
   try {
     tab = await browser.tabs.get(tabId);
@@ -348,6 +365,15 @@ async function placeTab(tabId) {
 
   const winIds = await normalWindowIds();
   const target = await findContainerGroup(store, desc, winIds);
+
+  if (
+    !force &&
+    isUnusedNewTab(tab) &&
+    (await wouldLeaveWindow(tab, target))
+  ) {
+    awaitingPlacement.add(tabId);
+    return;
+  }
 
   if (target == null) {
     const windowId = await windowForNewGroup(tab);
@@ -393,7 +419,7 @@ async function reconcileAll() {
   const byStore = new Map();
   for (const w of wins) {
     for (const tab of await browser.tabs.query({ windowId: w.id })) {
-      if (!eligible(tab)) continue;
+      if (!eligible(tab) || isUnusedNewTab(tab)) continue;
       const store = tab.cookieStoreId || DEFAULT_STORE;
       if (!byStore.has(store)) byStore.set(store, []);
       byStore.get(store).push(tab);
@@ -428,7 +454,12 @@ async function reconcileAll() {
     const ids = here
       .filter((t) => {
         const s = t.cookieStoreId || DEFAULT_STORE;
-        return eligible(t) && s === store && t.groupId !== groupId;
+        return (
+          eligible(t) &&
+          !isUnusedNewTab(t) &&
+          s === store &&
+          t.groupId !== groupId
+        );
       })
       .map((t) => t.id);
     if (ids.length) {
@@ -575,7 +606,7 @@ browser.menus.onClicked.addListener((info, tab) => {
   const id = info.menuItemId;
 
   if (id === MENU_REGROUP) {
-    serialize(() => placeTab(tab.id));
+    serialize(() => placeTab(tab.id, { force: true }));
     return;
   }
 
@@ -849,7 +880,20 @@ browser.tabs.onUpdated.addListener(
   { properties: ["status", "url"] }
 );
 
-browser.tabs.onRemoved.addListener((tabId) => dropPendingInherit(tabId));
+browser.tabs.onUpdated.addListener(
+  (tabId, changeInfo) => {
+    if (!awaitingPlacement.has(tabId)) return;
+    if (changeInfo.url === undefined || isBlankNewTab(changeInfo.url)) return;
+    awaitingPlacement.delete(tabId);
+    onTabSettled(tabId);
+  },
+  { properties: ["url"] }
+);
+
+browser.tabs.onRemoved.addListener((tabId) => {
+  dropPendingInherit(tabId);
+  awaitingPlacement.delete(tabId);
+});
 browser.tabs.onAttached.addListener((tabId) => onTabSettled(tabId));
 
 browser.contextualIdentities.onCreated.addListener(() =>
@@ -892,6 +936,9 @@ const ready = serialize(async () => {
         activeStore.set(t.windowId, t.cookieStoreId || DEFAULT_STORE);
       }
     }
+    // Save what was seeded too: the page may be suspended before any tab
+    // switch, and the next wake could not recover it.
+    await persistActiveStore();
   } finally {
     finishBoot();
   }
