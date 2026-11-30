@@ -49,6 +49,34 @@ function serialize(task) {
   return queue;
 }
 
+/* ------------------------------------------------------------------ *
+ * Boot gate. Firefox suspends an idle event page and wakes it with the very
+ * event that needs handling, so that event reaches us before `settings` and
+ * `activeStore` have been loaded. Handlers that depend on them wait here;
+ * finishBoot() is always called (see `ready`), so nothing can wait forever.
+ * ------------------------------------------------------------------ */
+let booted = false;
+const bootWaiters = [];
+let resolveBootDone;
+const bootDone = new Promise((resolve) => (resolveBootDone = resolve));
+
+function afterBoot(fn) {
+  if (booted) fn();
+  else bootWaiters.push(fn);
+}
+
+function finishBoot() {
+  booted = true;
+  for (const fn of bootWaiters.splice(0)) {
+    try {
+      fn();
+    } catch (err) {
+      console.error("[CTG]", err);
+    }
+  }
+  resolveBootDone();
+}
+
 /* ================================================================== *
  * Shared helpers
  * ================================================================== */
@@ -287,7 +315,63 @@ async function windowForNewGroup(tab) {
   }
 }
 
-async function placeTab(tabId) {
+/*
+ * Extensions can't give the address bar focus, and moving a tab to another
+ * window throws away the focus a new tab starts with. So a new tab the user is
+ * looking at but hasn't used yet is never moved. If it belongs elsewhere, a
+ * fresh one is created there instead (which does focus the address bar) as soon
+ * as it's known to be an idle new-tab page; until then it waits. A tab that
+ * navigates first is simply moved.
+ */
+const isUnusedNewTab = (tab) => tab.active && isBlankNewTab(tab.url);
+// about:blank doesn't count: a tab opened for a URL reports it before loading.
+const isIdleNewTabPage = (tab) =>
+  tab.status === "complete" && /^about:(newtab|home)$/i.test(tab.url || "");
+const awaitingPlacement = new Set(); // tabIds
+
+// windowId -> number of no-container tabs we are creating there ourselves, which
+// must not be mistaken for the user's and swapped into a container.
+const ownNewTabs = new Map();
+function expectOwnTab(windowId, delta) {
+  const n = (ownNewTabs.get(windowId) || 0) + delta;
+  if (n > 0) ownNewTabs.set(windowId, n);
+  else ownNewTabs.delete(windowId);
+}
+
+/**
+ * Replace the idle new tab `tab` with one in `target`'s window, or in a new
+ * window when the container has no group yet.
+ */
+async function recreateElsewhere(tab, store, target) {
+  const container = store === DEFAULT_STORE ? {} : { cookieStoreId: store };
+  if (target) {
+    if (store === DEFAULT_STORE) expectOwnTab(target.windowId, 1);
+    try {
+      await browser.tabs.create({
+        ...container,
+        windowId: target.windowId,
+        active: true,
+      });
+    } catch (err) {
+      if (store === DEFAULT_STORE) expectOwnTab(target.windowId, -1);
+      throw err;
+    }
+    await browser.windows.update(target.windowId, { focused: true });
+  } else {
+    await browser.windows.create({ ...container, focused: true });
+  }
+  await browser.tabs.remove(tab.id);
+}
+
+/** Would grouping `tab` take it out of its window? */
+async function wouldLeaveWindow(tab, target) {
+  if (target) return target.windowId !== tab.windowId;
+  if (settings.newGroupWindow !== "new") return false;
+  const siblings = await browser.tabs.query({ windowId: tab.windowId });
+  return siblings.length > 1;
+}
+
+async function placeTab(tabId, { force = false } = {}) {
   let tab;
   try {
     tab = await browser.tabs.get(tabId);
@@ -320,6 +404,29 @@ async function placeTab(tabId) {
 
   const winIds = await normalWindowIds();
   const target = await findContainerGroup(store, desc, winIds);
+
+  if (
+    !force &&
+    isUnusedNewTab(tab) &&
+    (await wouldLeaveWindow(tab, target))
+  ) {
+    // Look again: it may have finished loading, or navigated, meanwhile.
+    let latest;
+    try {
+      latest = await browser.tabs.get(tabId);
+    } catch {
+      return;
+    }
+    if (isUnusedNewTab(latest)) {
+      if (isIdleNewTabPage(latest)) {
+        awaitingPlacement.delete(tabId);
+        await recreateElsewhere(latest, store, target);
+      } else {
+        awaitingPlacement.add(tabId);
+      }
+      return;
+    }
+  }
 
   if (target == null) {
     const windowId = await windowForNewGroup(tab);
@@ -365,7 +472,7 @@ async function reconcileAll() {
   const byStore = new Map();
   for (const w of wins) {
     for (const tab of await browser.tabs.query({ windowId: w.id })) {
-      if (!eligible(tab)) continue;
+      if (!eligible(tab) || isUnusedNewTab(tab)) continue;
       const store = tab.cookieStoreId || DEFAULT_STORE;
       if (!byStore.has(store)) byStore.set(store, []);
       byStore.get(store).push(tab);
@@ -400,7 +507,12 @@ async function reconcileAll() {
     const ids = here
       .filter((t) => {
         const s = t.cookieStoreId || DEFAULT_STORE;
-        return eligible(t) && s === store && t.groupId !== groupId;
+        return (
+          eligible(t) &&
+          !isUnusedNewTab(t) &&
+          s === store &&
+          t.groupId !== groupId
+        );
       })
       .map((t) => t.id);
     if (ids.length) {
@@ -448,6 +560,10 @@ function wasJustRouted(url) {
 async function handleRequest(details) {
   if (details.tabId < 0 || details.frameId !== 0) return {};
   if (wasJustRouted(details.url)) return {};
+
+  // On a cold wake this request can arrive before boot has decided which new
+  // tabs are waiting to inherit; answering early would let the link through.
+  if (!booted) await bootDone;
 
   // A blank new tab that was waiting to inherit a container is now navigating
   // somewhere — send it into that container *carrying this URL* (an external
@@ -543,7 +659,7 @@ browser.menus.onClicked.addListener((info, tab) => {
   const id = info.menuItemId;
 
   if (id === MENU_REGROUP) {
-    serialize(() => placeTab(tab.id));
+    serialize(() => placeTab(tab.id, { force: true }));
     return;
   }
 
@@ -559,13 +675,38 @@ browser.menus.onClicked.addListener((info, tab) => {
 
 // windowId -> cookieStoreId of the currently-active tab. onCreated fires before
 // onActivated, so when a foreground new tab appears this still holds the tab the
-// user was on.
+// user was on. Mirrored into storage.session (cleared on browser restart) so the
+// container you were on survives the event page being suspended; a cold wake
+// triggered by Ctrl+T can't recover it from the open tabs, because by then the
+// new tab is the active one.
 const activeStore = new Map();
+
+async function persistActiveStore() {
+  try {
+    await browser.storage.session.set({
+      activeStore: Object.fromEntries(activeStore),
+    });
+  } catch {
+    /* session storage unavailable; in-memory only */
+  }
+}
+
+async function loadActiveStore() {
+  try {
+    const s = await browser.storage.session.get("activeStore");
+    for (const [windowId, store] of Object.entries(s.activeStore || {})) {
+      activeStore.set(Number(windowId), store);
+    }
+  } catch {
+    /* seeded from the open tabs instead */
+  }
+}
 
 async function trackActive(windowId, tabId) {
   try {
     const t = await browser.tabs.get(tabId);
     activeStore.set(windowId, t.cookieStoreId || DEFAULT_STORE);
+    await persistActiveStore();
   } catch {
     /* tab gone */
   }
@@ -696,7 +837,7 @@ browser.runtime.onStartup.addListener(() => {
 });
 
 browser.tabs.onActivated.addListener(({ tabId, windowId }) => {
-  trackActive(windowId, tabId);
+  afterBoot(() => trackActive(windowId, tabId));
 });
 
 // Blank, opener-less, default-container new tabs opened while a container was
@@ -716,10 +857,24 @@ const isBlankNewTab = (url) =>
   !url || /^about:(blank|newtab|home|privatebrowsing)$/i.test(url);
 
 browser.tabs.onCreated.addListener((tab) => {
+  const coldStart = !booted;
+  afterBoot(() => {
+    handleCreated(tab);
+    if (coldStart) catchUpSettled(tab.id);
+  });
+});
+
+function handleCreated(tab) {
   // Capture the active container synchronously, before onActivated for this new
-  // tab overwrites it.
+  // tab overwrites it. (Both go through afterBoot, so on a cold wake they still
+  // run in event order.)
   const inheritFrom = activeStore.get(tab.windowId);
+  const ours =
+    ownNewTabs.has(tab.windowId) &&
+    (tab.cookieStoreId || DEFAULT_STORE) === DEFAULT_STORE;
+  if (ours) expectOwnTab(tab.windowId, -1);
   if (
+    !ours &&
     settings.newTabInheritsContainer &&
     inheritFrom &&
     inheritFrom !== DEFAULT_STORE &&
@@ -735,7 +890,29 @@ browser.tabs.onCreated.addListener((tab) => {
     return;
   }
   onTabSettled(tab.id);
-});
+}
+
+/**
+ * After a cold wake the tab's "finished loading" event can already have come
+ * and gone before it was marked pending, and nothing else would resolve it.
+ */
+async function catchUpSettled(tabId) {
+  let t;
+  try {
+    t = await browser.tabs.get(tabId);
+  } catch {
+    return;
+  }
+  const inheritFrom = pendingInherit.get(tabId);
+  if (
+    inheritFrom !== undefined &&
+    t.status === "complete" &&
+    /^about:(newtab|home)$/i.test(t.url || "")
+  ) {
+    pendingInherit.delete(tabId);
+    serialize(() => maybeInheritContainer(tabId, inheritFrom));
+  }
+}
 
 browser.tabs.onUpdated.addListener(
   (tabId, changeInfo, tab) => {
@@ -761,7 +938,23 @@ browser.tabs.onUpdated.addListener(
   { properties: ["status", "url"] }
 );
 
-browser.tabs.onRemoved.addListener((tabId) => dropPendingInherit(tabId));
+browser.tabs.onUpdated.addListener(
+  (tabId, changeInfo, tab) => {
+    if (!awaitingPlacement.has(tabId)) return;
+    const navigated =
+      changeInfo.url !== undefined && !isBlankNewTab(changeInfo.url);
+    const idle = changeInfo.status === "complete" && isIdleNewTabPage(tab);
+    if (!navigated && !idle) return;
+    awaitingPlacement.delete(tabId);
+    onTabSettled(tabId);
+  },
+  { properties: ["status", "url"] }
+);
+
+browser.tabs.onRemoved.addListener((tabId) => {
+  dropPendingInherit(tabId);
+  awaitingPlacement.delete(tabId);
+});
 browser.tabs.onAttached.addListener((tabId) => onTabSettled(tabId));
 
 browser.contextualIdentities.onCreated.addListener(() =>
@@ -794,11 +987,23 @@ browser.tabGroups.onRemoved.addListener((group) =>
  * ================================================================== */
 
 const ready = serialize(async () => {
-  await Promise.all([loadSettings(), loadGroupMap()]);
-  await buildMenus();
-  for (const t of await browser.tabs.query({ active: true })) {
-    activeStore.set(t.windowId, t.cookieStoreId || DEFAULT_STORE);
+  try {
+    await Promise.all([loadSettings(), loadGroupMap(), loadActiveStore()]);
+    // Only fill in windows the persisted map doesn't know about: after a cold
+    // wake the open tabs show the brand-new tab as active, which is not the
+    // container we want to inherit.
+    for (const t of await browser.tabs.query({ active: true })) {
+      if (!activeStore.has(t.windowId)) {
+        activeStore.set(t.windowId, t.cookieStoreId || DEFAULT_STORE);
+      }
+    }
+    // Save what was seeded too: the page may be suspended before any tab
+    // switch, and the next wake could not recover it.
+    await persistActiveStore();
+  } finally {
+    finishBoot();
   }
+  await buildMenus();
 });
 
 // Deferred so that, on a cold browser start, session restore has a moment to
