@@ -318,11 +318,50 @@ async function windowForNewGroup(tab) {
 /*
  * Extensions can't give the address bar focus, and moving a tab to another
  * window throws away the focus a new tab starts with. So a new tab the user is
- * looking at but hasn't used yet is never moved; it's grouped once it goes
- * somewhere (or by a later reconcile).
+ * looking at but hasn't used yet is never moved. If it belongs elsewhere, a
+ * fresh one is created there instead (which does focus the address bar) as soon
+ * as it's known to be an idle new-tab page; until then it waits. A tab that
+ * navigates first is simply moved.
  */
 const isUnusedNewTab = (tab) => tab.active && isBlankNewTab(tab.url);
+// about:blank doesn't count: a tab opened for a URL reports it before loading.
+const isIdleNewTabPage = (tab) =>
+  tab.status === "complete" && /^about:(newtab|home)$/i.test(tab.url || "");
 const awaitingPlacement = new Set(); // tabIds
+
+// windowId -> number of no-container tabs we are creating there ourselves, which
+// must not be mistaken for the user's and swapped into a container.
+const ownNewTabs = new Map();
+function expectOwnTab(windowId, delta) {
+  const n = (ownNewTabs.get(windowId) || 0) + delta;
+  if (n > 0) ownNewTabs.set(windowId, n);
+  else ownNewTabs.delete(windowId);
+}
+
+/**
+ * Replace the idle new tab `tab` with one in `target`'s window, or in a new
+ * window when the container has no group yet.
+ */
+async function recreateElsewhere(tab, store, target) {
+  const container = store === DEFAULT_STORE ? {} : { cookieStoreId: store };
+  if (target) {
+    if (store === DEFAULT_STORE) expectOwnTab(target.windowId, 1);
+    try {
+      await browser.tabs.create({
+        ...container,
+        windowId: target.windowId,
+        active: true,
+      });
+    } catch (err) {
+      if (store === DEFAULT_STORE) expectOwnTab(target.windowId, -1);
+      throw err;
+    }
+    await browser.windows.update(target.windowId, { focused: true });
+  } else {
+    await browser.windows.create({ ...container, focused: true });
+  }
+  await browser.tabs.remove(tab.id);
+}
 
 /** Would grouping `tab` take it out of its window? */
 async function wouldLeaveWindow(tab, target) {
@@ -371,8 +410,22 @@ async function placeTab(tabId, { force = false } = {}) {
     isUnusedNewTab(tab) &&
     (await wouldLeaveWindow(tab, target))
   ) {
-    awaitingPlacement.add(tabId);
-    return;
+    // Look again: it may have finished loading, or navigated, meanwhile.
+    let latest;
+    try {
+      latest = await browser.tabs.get(tabId);
+    } catch {
+      return;
+    }
+    if (isUnusedNewTab(latest)) {
+      if (isIdleNewTabPage(latest)) {
+        awaitingPlacement.delete(tabId);
+        await recreateElsewhere(latest, store, target);
+      } else {
+        awaitingPlacement.add(tabId);
+      }
+      return;
+    }
   }
 
   if (target == null) {
@@ -816,7 +869,12 @@ function handleCreated(tab) {
   // tab overwrites it. (Both go through afterBoot, so on a cold wake they still
   // run in event order.)
   const inheritFrom = activeStore.get(tab.windowId);
+  const ours =
+    ownNewTabs.has(tab.windowId) &&
+    (tab.cookieStoreId || DEFAULT_STORE) === DEFAULT_STORE;
+  if (ours) expectOwnTab(tab.windowId, -1);
   if (
+    !ours &&
     settings.newTabInheritsContainer &&
     inheritFrom &&
     inheritFrom !== DEFAULT_STORE &&
@@ -881,13 +939,16 @@ browser.tabs.onUpdated.addListener(
 );
 
 browser.tabs.onUpdated.addListener(
-  (tabId, changeInfo) => {
+  (tabId, changeInfo, tab) => {
     if (!awaitingPlacement.has(tabId)) return;
-    if (changeInfo.url === undefined || isBlankNewTab(changeInfo.url)) return;
+    const navigated =
+      changeInfo.url !== undefined && !isBlankNewTab(changeInfo.url);
+    const idle = changeInfo.status === "complete" && isIdleNewTabPage(tab);
+    if (!navigated && !idle) return;
     awaitingPlacement.delete(tabId);
     onTabSettled(tabId);
   },
-  { properties: ["url"] }
+  { properties: ["status", "url"] }
 );
 
 browser.tabs.onRemoved.addListener((tabId) => {

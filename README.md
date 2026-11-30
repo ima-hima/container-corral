@@ -98,8 +98,10 @@ above. This toggle has no effect on release or Beta Firefox.
 A tab *isn't* pulled into its container's window when that would empty Firefox's
 last remaining window. And a new tab you're looking at but haven't used yet is
 never moved to another window, because that would drop the address-bar focus
-(extensions can't restore it); it joins its group once you navigate somewhere,
-or at a later reconcile after you've switched away.
+(extensions can't restore it). Instead, once it has loaded the new-tab page, a
+fresh tab is created in the destination window (or in a new window, if the
+group doesn't exist yet) and the original is closed. With a blank new-tab page
+there is no safe signal that the tab is idle, so it waits until you navigate.
 
 **New-tab container inheritance** (off by default)
 

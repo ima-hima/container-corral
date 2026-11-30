@@ -718,3 +718,83 @@ test("cold wake right after startup, before any tab switch, still inherits", asy
 
   assert.ok(!h.state.tabs.some((x) => x.id === blank.id), "blank tab replaced");
 });
+
+/** A blank tab that has finished loading the new-tab page. */
+function openSettledTab(h, props) {
+  const t = h.addTab({ url: "about:newtab", active: true, ...props });
+  return Object.assign(h.state.tabs.find((x) => x.id === t.id), {
+    status: "complete",
+  });
+}
+
+test("a blank container tab whose group is elsewhere is recreated there, not moved", async () => {
+  const h = await loadBackground({ containers: [WORK] });
+  const member = h.addTab({ windowId: 2, cookieStoreId: "c-work", url: "https://w.test/" });
+  await h.bg.placeTab(member.id);
+  h.addTab({ windowId: 1, url: "https://plain.test/" });
+  // "Open in New Container Tab" from window 1; still loading when first seen.
+  const t = h.addTab({ windowId: 1, cookieStoreId: "c-work", url: "about:blank", active: true });
+  const calls = spyOnPlacement(h);
+
+  h.emit("tabs.onCreated", t);
+  await h.bg.settled();
+  const live = Object.assign(h.state.tabs.find((x) => x.id === t.id), {
+    url: "about:newtab",
+    status: "complete",
+  });
+  h.emit("tabs.onUpdated", t.id, { status: "complete" }, { ...live });
+  await h.bg.settled();
+
+  assert.ok(!h.state.tabs.some((x) => x.id === t.id), "original replaced");
+  const fresh = h.state.tabs.find((x) => x.windowId === 2 && x.id !== member.id);
+  assert.equal(fresh.cookieStoreId, "c-work");
+  assert.ok(fresh.active);
+  assert.equal(h.state.focusedWindowId, 2);
+  h.emit("tabs.onCreated", fresh);
+  await h.bg.settled();
+  assert.equal(fresh.groupId, h.state.tabs.find((x) => x.id === member.id).groupId);
+  assert.ok(calls.move.every((c) => c.windowId == null), "no cross-window move");
+});
+
+test("recreating a no-container tab doesn't make it inherit the other window's container", async () => {
+  const h = await loadBackground({ containers: [WORK], storageLocal: BOTH_ON });
+  const plain = h.addTab({ windowId: 2, url: "https://plain.test/" });
+  await h.bg.placeTab(plain.id); // "No Container" group in window 2
+  const work = h.addTab({ windowId: 2, cookieStoreId: "c-work", url: "https://w.test/", active: true });
+  await h.bg.trackActive(2, work.id); // window 2 is "on" a Work tab
+  h.addTab({ windowId: 1, url: "https://other.test/" });
+  const t = openSettledTab(h, { windowId: 1 });
+
+  await h.bg.placeTab(t.id);
+  const fresh = h.state.tabs.find((x) => x.windowId === 2 && ![plain.id, work.id].includes(x.id));
+  h.emit("tabs.onCreated", fresh);
+  h.emit("tabs.onUpdated", fresh.id, { status: "complete" }, {
+    ...fresh,
+    url: "about:newtab",
+    status: "complete",
+  });
+  await h.bg.settled();
+
+  const after = h.state.tabs.find((x) => x.id === fresh.id);
+  assert.ok(after, "replacement was not swapped again");
+  assert.equal(after.cookieStoreId, "firefox-default");
+  assert.equal(after.groupId, h.state.tabs.find((x) => x.id === plain.id).groupId);
+});
+
+test("a blank tab that needs a new group in a new window gets one at once", async () => {
+  const h = await loadBackground({ containers: [WORK] });
+  h.addTab({ windowId: 1, url: "https://plain.test/" });
+  const t = openSettledTab(h, { windowId: 1, cookieStoreId: "c-work" });
+  const calls = spyOnPlacement(h);
+
+  await h.bg.placeTab(t.id);
+  assert.ok(!h.state.tabs.some((x) => x.id === t.id), "original replaced");
+  const fresh = h.state.tabs.find((x) => x.cookieStoreId === "c-work");
+  assert.notEqual(fresh.windowId, 1);
+  assert.equal(calls.createWindow[0].tabId, undefined, "tab not moved into it");
+  h.emit("tabs.onCreated", fresh);
+  await h.bg.settled();
+
+  assert.equal(h.groupTitle(fresh.groupId), "Work");
+  assert.equal(calls.createWindow.length, 1, "no further windows");
+});

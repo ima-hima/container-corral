@@ -297,6 +297,10 @@ export function makeFakeBrowser(init = {}) {
           dropEmptyGroups();
         }
       }
+      // With no tab to adopt, a new window comes with a fresh tab of its own.
+      if (props.tabId == null) {
+        addTab({ windowId: id, cookieStoreId: props.cookieStoreId, active: true });
+      }
       if (props.focused !== false) state.focusedWindowId = id;
       return { id, incognito: false, type: "normal", focused: props.focused !== false };
     },
