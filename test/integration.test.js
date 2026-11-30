@@ -717,6 +717,11 @@ test("cold wake right after startup, before any tab switch, still inherits", asy
   await h.bg.settled();
 
   assert.ok(!h.state.tabs.some((x) => x.id === blank.id), "blank tab replaced");
+  // Replaced is not enough: it has to have landed in the container.
+  assert.equal(
+    h.state.tabs.filter((x) => x.cookieStoreId === "c-work").length,
+    2
+  );
 });
 
 /** A blank tab that has finished loading the new-tab page. */
@@ -797,4 +802,65 @@ test("a blank tab that needs a new group in a new window gets one at once", asyn
 
   assert.equal(h.groupTitle(fresh.groupId), "Work");
   assert.equal(calls.createWindow.length, 1, "no further windows");
+});
+
+/** A Work group in window 2, plus an unrelated page in window 1. */
+async function workGroupElsewhere(init = {}) {
+  const h = await loadBackground({ containers: [WORK], ...init });
+  const member = h.addTab({ windowId: 2, cookieStoreId: "c-work", url: "https://w.test/" });
+  await h.bg.placeTab(member.id);
+  h.addTab({ windowId: 1, url: "https://plain.test/" });
+  return { h, member };
+}
+
+test("the menu's 'move to group' still moves an unused new tab", async () => {
+  const { h, member } = await workGroupElsewhere();
+  const t = h.addTab({ windowId: 1, cookieStoreId: "c-work", url: "about:blank", active: true });
+
+  h.emit("menus.onClicked", { menuItemId: "ctg-regroup" }, { ...t });
+  await h.bg.settled();
+
+  const after = h.state.tabs.find((x) => x.id === t.id);
+  assert.equal(after.windowId, 2);
+  assert.equal(after.groupId, h.state.tabs.find((x) => x.id === member.id).groupId);
+});
+
+test("a tab that navigates while being placed is moved, not left waiting", async () => {
+  const { h } = await workGroupElsewhere();
+  const t = h.addTab({ windowId: 1, cookieStoreId: "c-work", url: "about:blank", active: true });
+  // It commits a URL after placeTab's first look at it.
+  const getAll = h.browser.windows.getAll;
+  h.browser.windows.getAll = async (...a) => {
+    h.state.tabs.find((x) => x.id === t.id).url = "https://late.test/";
+    return getAll(...a);
+  };
+
+  await h.bg.placeTab(t.id);
+
+  assert.equal(h.state.tabs.find((x) => x.id === t.id).windowId, 2);
+});
+
+test("a failed recreate doesn't exempt the user's next new tab from inheritance", async () => {
+  const h = await loadBackground({ containers: [WORK], storageLocal: BOTH_ON });
+  const plain = h.addTab({ windowId: 2, url: "https://plain.test/" });
+  await h.bg.placeTab(plain.id); // "No Container" group in window 2
+  const work = h.addTab({ windowId: 2, cookieStoreId: "c-work", url: "https://w.test/", active: true });
+  await h.bg.trackActive(2, work.id);
+  h.addTab({ windowId: 1, url: "https://other.test/" });
+  const doomed = openSettledTab(h, { windowId: 1 });
+
+  const create = h.browser.tabs.create;
+  h.browser.tabs.create = async () => {
+    throw new Error("window went away");
+  };
+  await assert.rejects(h.bg.placeTab(doomed.id));
+  h.browser.tabs.create = create;
+
+  const next = openSettledTab(h, { windowId: 2 }); // Ctrl+T on the Work tab
+  h.emit("tabs.onCreated", next);
+  h.emit("tabs.onUpdated", next.id, { status: "complete" }, { ...next });
+  await h.bg.settled();
+
+  assert.ok(!h.state.tabs.some((x) => x.id === next.id), "swapped as usual");
+  assert.equal(h.state.tabs.filter((x) => x.cookieStoreId === "c-work").length, 2);
 });
